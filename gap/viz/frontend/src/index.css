@@ -1154,3 +1154,48 @@ pre {
     grid-template-columns: 1fr;
   }
 }
+
+/* Recorded video (VideoView) and the side-by-side 2D video + 3D replay view */
+.video-view {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  height: 100%;
+  min-height: 0;
+}
+.video-view__tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.video-view__player {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  object-fit: contain;
+  background: #000;
+  border-radius: 18px;
+}
+.video-view__empty {
+  height: 100%;
+  display: grid;
+  place-items: center;
+}
+.split-2d-3d {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 12px;
+  height: 100%;
+  min-height: 0;
+}
+.split-2d-3d__pane {
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+}
+@media (max-width: 1100px) {
+  .split-2d-3d {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+  }
+}

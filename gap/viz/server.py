@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, WebSocket
+from fastapi.responses import Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
@@ -45,6 +46,11 @@ def create_app(
     # Include API routes
     app.include_router(api.router)
 
+    # The 3D replay (viser) runs on its own port. A browser that reaches this viewer through a
+    # tunnel or a forwarded port cannot reach that one, so the replay is also served here, same
+    # origin, under /replay3d/: its page over HTTP and its live connection over WebSocket.
+    _add_replay_proxy(app)
+
     # Serve frontend static files
     frontend_dist = frontend_dist_dir()
     if frontend_dist.exists():
@@ -70,3 +76,75 @@ def create_app(
             return FileResponse(frontend_dist / "index.html")
 
     return app
+
+
+def _replay_upstream() -> str:
+    """Where the running 3D replay listens (the port viser actually bound)."""
+    from .replay3d import active_replay_port
+    return f"127.0.0.1:{active_replay_port() or 8890}"
+
+
+def _add_replay_proxy(app: FastAPI) -> None:
+    import asyncio
+    import urllib.request
+
+
+    @app.get("/replay3d")
+    @app.get("/replay3d/{path:path}")
+    async def replay_http(request: Request, path: str = ""):
+        url = f"http://{_replay_upstream()}/{path}"
+        if request.url.query:
+            url += "?" + request.url.query
+
+        def fetch():
+            with urllib.request.urlopen(url, timeout=30) as r:
+                return r.status, r.headers.get("content-type", "application/octet-stream"), r.read()
+
+        try:
+            status, ctype, body = await asyncio.to_thread(fetch)
+        except Exception as e:  # replay not started yet, or stopped
+            return Response(f"3D replay server not reachable: {e}", status_code=502, media_type="text/plain")
+        return Response(body, status_code=status, media_type=ctype)
+
+    @app.websocket("/replay3d")
+    @app.websocket("/replay3d/{path:path}")
+    async def replay_ws(ws: WebSocket, path: str = ""):
+        import websockets
+
+        protocols = [p.strip() for p in ws.headers.get("sec-websocket-protocol", "").split(",") if p.strip()]
+        try:
+            upstream = await websockets.connect(f"ws://{_replay_upstream()}/{path}", subprotocols=protocols or None,
+                                                max_size=None, compression=None)
+        except Exception:
+            await ws.close(code=1011)
+            return
+        await ws.accept(subprotocol=upstream.subprotocol)
+
+        async def down():  # replay server -> browser
+            async for msg in upstream:
+                if isinstance(msg, bytes):
+                    await ws.send_bytes(msg)
+                else:
+                    await ws.send_text(msg)
+
+        async def up():  # browser -> replay server
+            while True:
+                m = await ws.receive()
+                if m["type"] == "websocket.disconnect":
+                    break
+                if m.get("bytes") is not None:
+                    await upstream.send(m["bytes"])
+                elif m.get("text") is not None:
+                    await upstream.send(m["text"])
+
+        tasks = [asyncio.create_task(down()), asyncio.create_task(up())]
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for t in tasks:
+                t.cancel()
+            await upstream.close()
+            try:
+                await ws.close()
+            except Exception:
+                pass

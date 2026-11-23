@@ -102,3 +102,13 @@ export async function replayNode(nodeId: string, trialPath?: string): Promise<Re
   if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
   return res.json();
 }
+
+export async function getTrialVideos(trialPath?: string): Promise<string[]> {
+  const res = await fetch(`${BASE}/trial/videos${trialParam(trialPath)}`);
+  if (!res.ok) return [];
+  return res.json();
+}
+
+export function trialVideoUrl(filename: string, trialPath?: string): string {
+  return `${BASE}/trial/video/${encodeURIComponent(filename)}${trialParam(trialPath)}`;
+}

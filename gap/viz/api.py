@@ -308,6 +308,23 @@ def get_subcall_asset(
     return FileResponse(path, media_type=_media_type(path))
 
 
+@router.get("/trial/videos")
+def list_trial_videos(trial: str | None = Query(None)) -> list[str]:
+    """Video files recorded with a trial (``*.mp4`` at the trial root)."""
+    trial_dir = _resolve_trial_dir(trial)
+    return sorted(p.name for p in trial_dir.glob("*.mp4") if p.is_file())
+
+
+@router.get("/trial/video/{filename}")
+def get_trial_video(filename: str, trial: str | None = Query(None)) -> FileResponse:
+    """Serve one of a trial's videos (range requests are handled by FileResponse)."""
+    trial_dir = _resolve_trial_dir(trial)
+    path = (trial_dir / filename).resolve()
+    if path.parent != trial_dir.resolve() or path.suffix.lower() != ".mp4" or not path.is_file():
+        raise HTTPException(404, f"Video not found: {filename}")
+    return FileResponse(path, media_type="video/mp4")
+
+
 @router.post("/trial/replay3d")
 def start_replay3d(trial: str | None = Query(None)):
     """Start a viser 3D replay server for a trial's scene_log data."""
@@ -325,7 +342,9 @@ def start_replay3d(trial: str | None = Query(None)):
     try:
         from .replay3d import start_replay_server
         url = start_replay_server(trial_dir, port=8890)
-        return {"url": url}
+        # same origin (server.py proxies /replay3d/ to the replay port), so it also works
+        # through a tunnel that forwards only the viewer's port; the direct URL is kept too
+        return {"url": "/replay3d/", "direct_url": url}
     except Exception as e:
         import traceback
         traceback.print_exc()

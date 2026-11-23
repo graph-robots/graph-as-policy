@@ -1,12 +1,13 @@
 import { useEffect, useState } from "react";
-import { getTrials, getVizTrial } from "./api/client";
+import { getTrialVideos, getTrials, getVizTrial } from "./api/client";
 import { ExecutionView } from "./components/ExecutionView";
 import { InspectorPanel } from "./components/InspectorPanel";
 import { SceneView } from "./components/SceneView";
 import { StateMachineView } from "./components/StateMachineView";
+import { VideoView } from "./components/VideoView";
 import type { Selection, VizTrial } from "./types/viz";
 
-type ViewMode = "state-machine" | "execution" | "3d-scene";
+type ViewMode = "state-machine" | "execution" | "3d-scene" | "video" | "video-3d";
 
 export default function App() {
   const [trials, setTrials] = useState<string[]>([]);
@@ -16,6 +17,7 @@ export default function App() {
   const [selected, setSelected] = useState<Selection | null>(null);
   const [hovered, setHovered] = useState<Selection | null>(null);
   const [loading, setLoading] = useState(true);
+  const [hasVideo, setHasVideo] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -41,7 +43,9 @@ export default function App() {
         if (cancelled) return;
         setViz(nextViz);
         setSelected(initialSelection(nextViz));
-        setView(initialView(nextViz));
+        const vids = await getTrialVideos(firstTrial);
+        setHasVideo(vids.length > 0);
+        setView(vids.length > 0 ? (nextViz.meta.has_scene_log ? "video-3d" : "video") : initialView(nextViz));
       } catch (nextError) {
         if (!cancelled) setError(String(nextError));
       } finally {
@@ -81,7 +85,9 @@ export default function App() {
       setViz(nextViz);
       setSelected(initialSelection(nextViz));
       setHovered(null);
-      setView(initialView(nextViz));
+      const vids = await getTrialVideos(path);
+      setHasVideo(vids.length > 0);
+      setView(vids.length > 0 ? (nextViz.meta.has_scene_log ? "video-3d" : "video") : initialView(nextViz));
     } catch (nextError) {
       setError(String(nextError));
     } finally {
@@ -129,8 +135,9 @@ export default function App() {
       <main className="workspace-shell">
         <div className="workspace-toolbar">
           <div className="view-tabs">
-            {(["state-machine", "execution", "3d-scene"] as ViewMode[]).map((mode) => {
-              const disabled = mode === "3d-scene" && !viz.meta.has_scene_log;
+            {(["state-machine", "execution", "3d-scene", "video", "video-3d"] as ViewMode[]).map((mode) => {
+              const disabled = ((mode === "3d-scene" || mode === "video-3d") && !viz.meta.has_scene_log)
+                || ((mode === "video" || mode === "video-3d") && !hasVideo);
               return (
                 <button
                   key={mode}
@@ -171,6 +178,15 @@ export default function App() {
             )}
             {view === "3d-scene" && (
               <SceneView trialPath={activeTrial} />
+            )}
+            {view === "video" && (
+              <VideoView trialPath={activeTrial} />
+            )}
+            {view === "video-3d" && (
+              <div className="split-2d-3d">
+                <div className="split-2d-3d__pane"><VideoView trialPath={activeTrial} /></div>
+                <div className="split-2d-3d__pane"><SceneView trialPath={activeTrial} /></div>
+              </div>
             )}
           </section>
 
@@ -224,6 +240,10 @@ function labelForView(view: ViewMode): string {
       return "Execution";
     case "3d-scene":
       return "3D Scene";
+    case "video":
+      return "2D Video";
+    case "video-3d":
+      return "2D + 3D";
     default:
       return view;
   }

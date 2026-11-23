@@ -89,6 +89,7 @@ class SceneReplay:
         self._pointclouds: dict[str, list[tuple[float, np.ndarray, np.ndarray | None]]] = {}
         self.obbs: list[dict] = []
         self.poses: list[dict] = []
+        self.cloud_series: dict = {}
         self.events: list[dict] = []
 
         self._load()
@@ -145,6 +146,20 @@ class SceneReplay:
         if poses_path.exists():
             with open(poses_path) as f:
                 self.poses = json.load(f)
+
+        # Time series logged with TrialLogger.log_pointcloud: {name: (timestamps, [points], [colors])}
+        self.cloud_series: dict[str, tuple[np.ndarray, list, list]] = {}
+        pc_dir = self.scene_log_dir / "pointclouds"
+        if pc_dir.exists():
+            for f in sorted(pc_dir.glob("*.npz")):
+                try:
+                    d = np.load(str(f))
+                    n = int(d["num_frames"]) if "num_frames" in d.files else 0
+                    pts = [d[f"points_{i}"] for i in range(n)]
+                    clr = [d[f"colors_{i}"] if f"colors_{i}" in d.files else None for i in range(n)]
+                    self.cloud_series[f.stem] = (np.asarray(d["timestamps"], dtype=np.float64), pts, clr)
+                except Exception:
+                    logger.debug("could not read point cloud series %s", f, exc_info=True)
 
         events_path = self.scene_log_dir / "events.json"
         if events_path.exists():
@@ -466,6 +481,11 @@ def stop_replay_server() -> None:
         time.sleep(1.0)
 
 
+def active_replay_port() -> int | None:
+    """The port the running 3D replay actually bound (None when no replay runs)."""
+    return _active_server.get_port() if _active_server is not None else None
+
+
 def start_replay_server(trial_dir: str | Path, port: int = _REPLAY_PORT) -> str:
     """Start a viser server with 3D scene replay. Returns the URL.
 
@@ -513,6 +533,20 @@ def start_replay_server(trial_dir: str | Path, port: int = _REPLAY_PORT) -> str:
             arm_base_Ts.append(None)
 
     server = viser.ViserServer(host="0.0.0.0", port=port)
+
+    # Opening view: a run may state where the 3D view starts (scene_log meta "initial_view":
+    # eye, look_at, up, fov_y in degrees); otherwise viser picks its own default.
+    iv = replay.meta.get("initial_view")
+    if iv:
+        try:
+            server.initial_camera.position = tuple(float(v) for v in iv["eye"])
+            server.initial_camera.look_at = tuple(float(v) for v in iv["look_at"])
+            if iv.get("up") is not None:
+                server.initial_camera.up = tuple(float(v) for v in iv["up"])
+            if iv.get("fov_y") is not None:
+                server.initial_camera.fov = float(np.radians(float(iv["fov_y"])))
+        except Exception:
+            logger.debug("could not apply initial_view %s", iv, exc_info=True)
 
     max_step = max(replay.num_steps - 1, 0)
 
@@ -610,6 +644,32 @@ def start_replay_server(trial_dir: str | Path, port: int = _REPLAY_PORT) -> str:
                     f"/camera/{cam_name}/frustum", **frustum_kwargs,
                 )
 
+        # --- Time series: point clouds and named poses, the frame nearest this step ---
+        t_now = None
+        if replay.joint_timestamps is not None and step_idx < len(replay.joint_timestamps):
+            t_now = float(replay.joint_timestamps[step_idx])
+        if t_now is not None:
+            for name, (ts, pts_l, clr_l) in replay.cloud_series.items():
+                if len(ts) == 0:
+                    continue
+                k = int(np.argmin(np.abs(ts - t_now)))
+                pts, clr = pts_l[k], clr_l[k]
+                if clr is None:
+                    colors = np.full((len(pts), 3), [0, 200, 0], dtype=np.uint8)
+                else:
+                    colors = np.clip(clr * 255, 0, 255).astype(np.uint8) if clr.max() <= 1.0 else clr.astype(np.uint8)
+                server.scene.add_point_cloud(f"/series/{name}", points=np.asarray(pts, dtype=np.float32),
+                                             colors=colors, point_size=0.004, point_shape="circle")
+            if replay.poses:
+                latest: dict[str, dict] = {}
+                for p in replay.poses:
+                    if p.get("timestamp", 0.0) <= t_now + 1e-9:
+                        latest[p["name"]] = p
+                for name, p in latest.items():
+                    server.scene.add_frame(f"/pose/{name}", position=np.asarray(p["position"], dtype=np.float32),
+                                           wxyz=np.asarray(p["quaternion_wxyz"], dtype=np.float32),
+                                           axes_length=0.06, axes_radius=0.003)
+
         # --- OBBs ---
         if replay.obbs:
             for i, obb in enumerate(replay.obbs):
@@ -667,6 +727,6 @@ def start_replay_server(trial_dir: str | Path, port: int = _REPLAY_PORT) -> str:
         update_scene(int(event.target.value))
 
     _active_server = server
-    url = f"http://localhost:{port}"
+    url = f"http://localhost:{server.get_port()}"  # viser moves to the next free port when this one is taken
     logger.info("Viser 3D replay started at %s (%d steps)", url, replay.num_steps)
     return url
