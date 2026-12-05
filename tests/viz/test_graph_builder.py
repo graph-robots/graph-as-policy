@@ -68,14 +68,24 @@ def test_two_stage_control_edges(tmp_path, golden_tool_registry) -> None:
         ("perceive_sg.detect", "perceive_sg.check", "success", ""),
         ("grasp_sg.plan", "grasp_sg.move", "success", ""),
         ("grasp_sg.move", "grasp_sg.grasped", "success", ""),
-        # intra-subgraph conditional transition
-        ("perceive_sg.check", "perceive_sg.found", "transition", "yes"),
+        # intra-subgraph conditional branch
+        ("perceive_sg.check", "perceive_sg.found", "branch", "yes"),
         # top-level transitions (exit value → next subgraph / end node)
         ("perceive_sg.found", "grasp_sg", "transition", "found"),
         ("perceive_sg.not_found", "abort", "transition", "not_found"),
         ("grasp_sg.grasped", "done", "transition", "grasped"),
         ("grasp_sg.failed", "abort", "transition", "failed"),
     }
+
+    # Invariant: every "transition" edge targets a top-level subgraph ID,
+    # whereas every "branch" edge targets an intra-subgraph state ID.
+    subgraph_ids = {sg.subgraph_id for sg in graph.subgraphs}
+    state_ids = {s.state_id for s in graph.states}
+    for edge in graph.control_edges:
+        if edge.edge_type == "transition":
+            assert edge.target in subgraph_ids
+        elif edge.edge_type == "branch":
+            assert edge.target in state_ids
 
 
 def test_two_stage_data_edges_and_ports(tmp_path, golden_tool_registry) -> None:
@@ -188,3 +198,28 @@ def test_workflow_graph_serializes_to_json(tmp_path, golden_tool_registry) -> No
     assert isinstance(payload["control_edges"], list)
     import json
     json.dumps(payload)  # must not raise
+
+
+def test_view_builder_handles_intra_subgraph_branch_edges(tmp_path, golden_tool_registry) -> None:
+    """Intra-subgraph conditional branches must not pollute subgraph lanes and must keep labels."""
+    from gap.viz.models import NodeTraceData
+    from gap.viz.view_builder import build_viz_trial
+
+    graph = _build(tmp_path, two_stage_graph(), golden_tool_registry, check_script=True)
+    nodes = [
+        NodeTraceData(node_id="perceive_sg.detect", status="ok", started_at=1.0, finished_at=2.0),
+        NodeTraceData(node_id="perceive_sg.check", status="ok", started_at=2.0, finished_at=3.0),
+        NodeTraceData(node_id="perceive_sg.found", status="ok", started_at=3.0, finished_at=3.1),
+    ]
+    viz = build_viz_trial(graph, nodes, raw_trace={})
+
+    lane_ids = {lane.id for lane in viz.execution.lanes}
+    assert "perceive_sg.found" not in lane_ids
+
+    check_transitions = [
+        t for t in viz.execution.transitions
+        if t.source_step_id.startswith("step:perceive_sg.check:")
+    ]
+    assert len(check_transitions) == 1
+    assert check_transitions[0].kind == "state"
+    assert check_transitions[0].label == "yes"

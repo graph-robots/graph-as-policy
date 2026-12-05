@@ -39,7 +39,7 @@ export interface StateSchema {
 export interface ControlEdge {
   source: string;
   target: string;
-  edge_type: "success" | "failure" | "transition";
+  edge_type: "success" | "failure" | "branch" | "transition";
   label: string;
 }
 
