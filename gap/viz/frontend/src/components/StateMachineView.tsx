@@ -43,6 +43,12 @@ async function computeLayout(
   graph: WorkflowGraph,
   expandedSubgraphs: Set<string>,
 ): Promise<{ nodes: Node[]; edges: Edge[] }> {
+  const sgMap = new Map<string, SubgraphSchema>();
+  for (const sg of graph.subgraphs) sgMap.set(sg.subgraph_id, sg);
+
+  const isTopLevelTransition = (ce: WorkflowGraph["control_edges"][number]): boolean =>
+    ce.edge_type === "transition" && sgMap.has(ce.target);
+
   const statesBySubgraph = new Map<string, StateSchema[]>();
   for (const sg of graph.subgraphs) statesBySubgraph.set(sg.subgraph_id, []);
   for (const state of graph.states) {
@@ -76,7 +82,7 @@ async function computeLayout(
 
     const childEdges: ElkExtendedEdge[] = [];
     for (const ce of graph.control_edges) {
-      if (ce.edge_type === "transition") continue;
+      if (isTopLevelTransition(ce)) continue;
       const srcInSg = states.find((s) => s.state_id === ce.source);
       const tgtInSg = states.find((s) => s.state_id === ce.target);
       if (srcInSg && tgtInSg) {
@@ -103,8 +109,9 @@ async function computeLayout(
   }
 
   for (const ce of graph.control_edges) {
-    if (ce.edge_type !== "transition") continue;
+    if (!isTopLevelTransition(ce)) continue;
     const srcSgName = ce.source.split(".")[0];
+    if (!sgMap.has(srcSgName)) continue;
     elkEdges.push({
       id: `elk_trans_${ce.source}_${ce.target}`,
       sources: [`sg_${srcSgName}`],
@@ -130,9 +137,6 @@ async function computeLayout(
 
   const rfNodes: Node[] = [];
   const rfEdges: Edge[] = [];
-
-  const sgMap = new Map<string, SubgraphSchema>();
-  for (const sg of graph.subgraphs) sgMap.set(sg.subgraph_id, sg);
 
   for (const elkSg of layoutResult.children ?? []) {
     const sgName = elkSg.id.replace(/^sg_/, "");
@@ -167,8 +171,9 @@ async function computeLayout(
   }
 
   for (const ce of graph.control_edges) {
-    if (ce.edge_type === "transition") {
+    if (isTopLevelTransition(ce)) {
       const srcSgName = ce.source.split(".")[0];
+      if (!sgMap.has(srcSgName)) continue;
       const sourceExpanded = expandedSubgraphs.has(srcSgName);
       rfEdges.push({
         id: `ctrl_trans_${ce.source}_${ce.target}`,
@@ -208,6 +213,7 @@ function StateMachineViewInner({ workflow, selected, onSelect }: Props) {
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [allExpanded, setAllExpanded] = useState(false);
+  const [layoutError, setLayoutError] = useState<string | null>(null);
 
   useEffect(() => {
     setExpanded(new Set());
@@ -221,11 +227,18 @@ function StateMachineViewInner({ workflow, selected, onSelect }: Props) {
 
   useEffect(() => {
     let cancelled = false;
-    void computeLayout(workflow, effectiveExpanded).then(({ nodes: n, edges: e }) => {
-      if (cancelled) return;
-      setNodes(n);
-      setEdges(e);
-    });
+    setLayoutError(null);
+    computeLayout(workflow, effectiveExpanded)
+      .then(({ nodes: n, edges: e }) => {
+        if (cancelled) return;
+        setNodes(n);
+        setEdges(e);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        console.error("StateMachineView ELK layout failed:", err);
+        setLayoutError(err instanceof Error ? err.message : String(err));
+      });
     return () => {
       cancelled = true;
     };
@@ -267,6 +280,11 @@ function StateMachineViewInner({ workflow, selected, onSelect }: Props) {
 
   return (
     <div className="statemachine-view">
+      {layoutError && (
+        <div className="screen-state screen-state--error">
+          <div>Failed to lay out workflow graph: {layoutError}</div>
+        </div>
+      )}
       <ReactFlow
         nodes={highlightedNodes}
         edges={edges}

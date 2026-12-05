@@ -52,7 +52,7 @@ class StateSchema(BaseModel):
 class ControlEdge(BaseModel):
     source: str
     target: str
-    edge_type: str  # "success" | "failure" | "transition"
+    edge_type: str  # "success" | "failure" | "branch" | "transition"
     label: str = ""
 
 

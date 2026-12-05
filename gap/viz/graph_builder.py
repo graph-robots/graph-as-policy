@@ -149,7 +149,7 @@ def build_workflow_graph(
                 control_edges.append(ControlEdge(
                     source=f"{sg_name}.{src}",
                     target=f"{sg_name}.{dst}",
-                    edge_type="transition",
+                    edge_type="branch",
                     label=label,
                 ))
 
