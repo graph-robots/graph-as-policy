@@ -3,7 +3,7 @@ import { getSmoothStepPath, type EdgeProps } from "@xyflow/react";
 import { getControlEdgeColor } from "../styles/theme";
 
 export interface ControlEdgeData {
-  edge_type: "success" | "failure" | "transition";
+  edge_type: "success" | "failure" | "branch" | "transition";
   label: string;
   [key: string]: unknown;
 }
@@ -22,6 +22,7 @@ export const ControlEdge = memo(function ControlEdge({
   const { edge_type, label } = (data ?? {}) as ControlEdgeData;
   const color = getControlEdgeColor(edge_type);
   const isTransition = edge_type === "transition";
+  const showLabel = (isTransition || edge_type === "branch") && Boolean(label);
   const isDashed = edge_type === "failure";
 
   const [path, labelX, labelY] = getSmoothStepPath({
@@ -65,8 +66,8 @@ export const ControlEdge = memo(function ControlEdge({
         markerEnd={`url(#${markerId})`}
       />
 
-      {/* Label for transition edges */}
-      {isTransition && label && (
+      {/* Label for transition and branch edges */}
+      {showLabel && (
         <g>
           <rect
             x={labelX - label.length * 4.6 - 8}

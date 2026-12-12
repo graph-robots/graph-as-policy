@@ -285,7 +285,7 @@ def _build_execution_transitions(
                 kind = "subgraph"
             else:
                 candidate = _first_step_after(state_to_steps.get(edge.target, []), step.sequence)
-                label = edge.edge_type
+                label = edge.label or edge.edge_type
                 kind = "state"
             if candidate is None:
                 continue
