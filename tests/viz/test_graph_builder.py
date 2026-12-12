@@ -213,8 +213,12 @@ def test_view_builder_handles_intra_subgraph_branch_edges(tmp_path, golden_tool_
     ]
     viz = build_viz_trial(graph, nodes, raw_trace={})
 
-    lane_ids = {lane.id for lane in viz.execution.lanes}
-    assert "perceive_sg.found" not in lane_ids
+    columns = {lane.id: lane.column for lane in viz.execution.lanes}
+    assert "perceive_sg.found" not in columns
+    # A state can consume a column without appearing as a lane.
+    assert columns["perceive_sg"] == 0
+    assert columns["grasp_sg"] == 1
+    assert sorted(columns.values()) == list(range(len(columns)))
 
     check_transitions = [
         t for t in viz.execution.transitions
