@@ -7,7 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from gap_core.errors import WorkflowValidationError
+from gap_core.errors import GraphValidationError, WorkflowValidationError
+from gap_core.tools import ToolRegistry
 
 from gap.runtime.validate import validate_workflow
 from gap.runtime.workflow import (
@@ -482,12 +483,23 @@ class _FakeToolRegistry:
         return self._tools[name]
 
 
-def _unit_schema(inputs: dict, outputs: dict):
+def _unit_schema(
+    inputs: dict,
+    outputs: dict,
+    *,
+    required: set[str] | None = None,
+):
     """UnitSchema-shaped object (gap.tools.schema): FieldInfo rows carry
     the original python_type hint."""
+    req = set(inputs.keys()) if required is None else required
     return SimpleNamespace(
         inputs={
-            k: SimpleNamespace(name=k, python_type=v, type_str="", required=True)
+            k: SimpleNamespace(
+                name=k,
+                python_type=v,
+                type_str="",
+                required=(k in req),
+            )
             for k, v in inputs.items()
         },
         outputs={
@@ -511,7 +523,9 @@ def test_unknown_tool_degrades_to_warning(tmp_path: Path) -> None:
 
 
 def test_registered_tool_schema_introspects_without_issues(tmp_path: Path) -> None:
-    p = _write_workflow(tmp_path, _minimal_workflow())
+    raw = _minimal_workflow()
+    raw["subgraphs"]["sg_def"]["nodes"]["step"]["inputs"] = {"speed": 0.5}
+    p = _write_workflow(tmp_path, raw)
     wf = load_workflow(p)
     registry = _FakeToolRegistry({
         "robot.go_home": SimpleNamespace(
@@ -520,6 +534,258 @@ def test_registered_tool_schema_introspects_without_issues(tmp_path: Path) -> No
     })
     issues = validate_workflow(wf, tool_registry=registry)
     assert issues == [], issues
+
+
+def _tool_workflow(tmp_path: Path, tool: str, inputs: dict):
+    raw = _minimal_workflow()
+    raw["subgraphs"]["sg_def"]["nodes"]["step"].update(tool=tool, inputs=inputs)
+    return load_workflow(_write_workflow(tmp_path, raw))
+
+
+def test_tool_unknown_kwarg_is_error_T1(tmp_path: Path) -> None:
+    """Unknown kwarg on a type=tool node fails pre-flight validation (T1)."""
+
+    def search(
+        query: str,
+        min_score: float = 0.0,
+        max_score: float = 1.0,
+    ) -> dict:
+        return {"ok": True}
+
+    reg = ToolRegistry()
+    reg.register_callable("test.search", search, summary="search")
+
+    wf = _tool_workflow(tmp_path, "test.search", {"query": "abc", "min_socre": 0.1})
+    issues = validate_workflow(wf, tool_registry=reg)
+    errors = [i for i in issues if i.severity == "error"]
+    assert len(errors) == 1, errors
+    assert errors[0].node_id == "subgraphs.sg_def.nodes.step.inputs"
+    assert "'min_socre'" in errors[0].message
+    assert "did you mean 'min_score'?" in errors[0].message
+    assert "(T1)" in errors[0].message
+
+
+def test_tool_missing_required_kwarg_is_error_T1(tmp_path: Path) -> None:
+    """Missing required kwarg on a type=tool node fails pre-flight validation (T1)."""
+
+    def summarize(values: list[float], scale: float = 0.5) -> dict:
+        return {"ok": True}
+
+    reg = ToolRegistry()
+    reg.register_callable("test.summarize", summarize, summary="summarize")
+
+    wf = _tool_workflow(tmp_path, "test.summarize", {"scale": 0.25})
+    issues = validate_workflow(wf, tool_registry=reg)
+    errors = [i for i in issues if i.severity == "error"]
+    assert len(errors) == 1, errors
+    assert "'values'" in errors[0].message
+    assert "(T1)" in errors[0].message
+
+
+def test_tool_valid_kwargs_and_refs_pass_T1(tmp_path: Path) -> None:
+    """Required kwarg supplied via $ref and optional kwarg omitted pass cleanly."""
+
+    def fetch() -> dict:
+        return {"values": [0.0, 0.0, 0.0]}
+
+    def summarize(values: list[float], scale: float = 0.5) -> dict:
+        return {"ok": True}
+
+    reg = ToolRegistry()
+    reg.register_callable("test.fetch", fetch, summary="get")
+    reg.register_callable("test.summarize", summarize, summary="summarize")
+
+    raw = _minimal_workflow()
+    raw["subgraphs"]["sg_def"]["nodes"] = {
+        "fetch": {"type": "tool", "tool": "test.fetch", "inputs": {}},
+        "step": {
+            "type": "tool",
+            "tool": "test.summarize",
+            "inputs": {"values": {"$ref": "fetch.values"}},
+        },
+        "ok": {"type": "noop"},
+    }
+    raw["subgraphs"]["sg_def"]["edges"] = [
+        ["START", "fetch"],
+        ["fetch", "step"],
+        ["step", "ok"],
+        ["ok", "END"],
+    ]
+    wf = load_workflow(_write_workflow(tmp_path, raw))
+    issues = validate_workflow(wf, tool_registry=reg)
+    assert issues == [], issues
+
+
+def test_tool_var_kwargs_allows_extra_keys_but_checks_required_T1(tmp_path: Path) -> None:
+    """A tool with **kwargs accepts extra keys while still enforcing required params."""
+
+    def flexible(required_arg: str, **kwargs) -> dict:
+        return {"ok": True}
+
+    reg = ToolRegistry()
+    reg.register_callable("test.flexible", flexible, summary="flex")
+
+    wf = _tool_workflow(tmp_path, "test.flexible", {"required_arg": "go", "arbitrary_extra": 123})
+    assert validate_workflow(wf, tool_registry=reg) == []
+
+    # Missing required_arg is still caught even with **kwargs
+    wf2 = _tool_workflow(tmp_path, "test.flexible", {"arbitrary_extra": 123})
+    errors = [i for i in validate_workflow(wf2, tool_registry=reg) if i.severity == "error"]
+    assert len(errors) == 1, errors
+    assert "'required_arg'" in errors[0].message
+
+
+def test_tool_requires_ctx_not_treated_as_required_input_T1(tmp_path: Path) -> None:
+    """Injected ctx / custom first param with requires_ctx=True is excluded from T1."""
+
+    def with_ctx(ctx, count: int) -> dict:
+        return {"count": count}
+
+    def with_conn(conn, count: int) -> dict:
+        return {"count": count}
+
+    reg = ToolRegistry()
+    reg.register_callable("test.with_ctx", with_ctx, summary="ctx")
+    reg.register_callable("test.with_conn", with_conn, summary="conn", requires_ctx=True)
+
+    for tool_name in ("test.with_ctx", "test.with_conn"):
+        wf = _tool_workflow(tmp_path, tool_name, {"count": 3})
+        assert validate_workflow(wf, tool_registry=reg) == []
+
+
+def test_rpc_tool_checks_required_and_optional_inputs_T1(tmp_path: Path) -> None:
+    reg = ToolRegistry()
+    schema = _unit_schema({"query": str, "limit": int}, {}, required={"query"})
+    reg.register_rpc("test.search", client=None, schema=schema)
+
+    valid = _tool_workflow(tmp_path, "test.search", {"query": "abc"})
+    assert validate_workflow(valid, tool_registry=reg) == []
+
+    invalid = _tool_workflow(tmp_path, "test.search", {"limit": 5})
+    errors = [i for i in validate_workflow(invalid, tool_registry=reg) if i.severity == "error"]
+    assert len(errors) == 1, errors
+    assert "requires 'query'" in errors[0].message
+
+
+def test_tool_rpc_empty_schema_stub_skipped_T1(tmp_path: Path) -> None:
+    """An RPC tool registered without an explicit schema does not reject kwargs."""
+    reg = ToolRegistry()
+    reg.register_rpc("bundle.remote_tool", client=None, summary="rpc stub")
+
+    wf = _tool_workflow(tmp_path, "bundle.remote_tool", {"prompt": "hello"})
+    errors = [i for i in validate_workflow(wf, tool_registry=reg) if i.severity == "error"]
+    assert errors == [], errors
+
+
+def test_top_level_tool_node_validated_T1(tmp_path: Path) -> None:
+    """Top-level workflow type=tool nodes are also validated against tool_registry."""
+
+    def ping(host: str) -> dict:
+        return {"ok": True}
+
+    reg = ToolRegistry()
+    reg.register_callable("test.ping", ping, summary="ping")
+
+    raw = {
+        "version": 3,
+        "meta": {},
+        "nodes": {
+            "p": {"type": "tool", "tool": "test.ping", "inputs": {"hostname": "x"}},
+            "done": {"type": "end", "status": "success"},
+        },
+        "edges": [["START", "p"], ["p", "done"]],
+    }
+    wf = load_workflow(_write_workflow(tmp_path, raw))
+    errors = [i for i in validate_workflow(wf, tool_registry=reg) if i.severity == "error"]
+    assert len(errors) == 2, errors
+    assert all(e.node_id == "workflow.nodes.p.inputs" for e in errors)
+    msgs = " ".join(e.message for e in errors)
+    assert "'hostname'" in msgs
+    assert "'host'" in msgs
+
+
+def test_executor_rejects_bad_tool_kwarg_before_any_node_runs_T1(tmp_path: Path) -> None:
+    """Bad kwarg on a later tool node raises GraphValidationError before node 1 executes."""
+    from gap.runtime.executor import WorkflowExecutor
+
+    executed: list[str] = []
+
+    def first() -> dict:
+        executed.append("first")
+        return {"ok": True}
+
+    def second(min_score: float = 0.0) -> dict:
+        executed.append("second")
+        return {"ok": True}
+
+    reg = ToolRegistry()
+    reg.register_callable("test.first", first, summary="record dispatch")
+    reg.register_callable("test.second", second, summary="search")
+
+    raw = _minimal_workflow()
+    raw["subgraphs"]["sg_def"]["nodes"] = {
+        "first": {"type": "tool", "tool": "test.first", "inputs": {}},
+        "second": {
+            "type": "tool",
+            "tool": "test.second",
+            "inputs": {"min_socre": 0.1},
+        },
+        "ok": {"type": "noop"},
+    }
+    raw["subgraphs"]["sg_def"]["edges"] = [
+        ["START", "first"],
+        ["first", "second"],
+        ["second", "ok"],
+        ["ok", "END"],
+    ]
+    _write_workflow(tmp_path, raw)
+    ex = WorkflowExecutor(tmp_path, tool_registry=reg)
+    with pytest.raises(GraphValidationError) as excinfo:
+        ex.execute()
+    assert executed == [], "earlier node must not run when a later node has bad kwargs"
+    assert "min_socre" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("key", ["name", "ctx", "self", "conn", "positional"])
+def test_execute_rejects_unbindable_tool_inputs_before_first_dispatch_T1(
+    tmp_path: Path,
+    key: str,
+) -> None:
+    """The entire dispatch chain must accept a key, even with **kwargs."""
+    import gap
+
+    calls = []
+
+    def first():
+        calls.append("first")
+
+    def with_context(conn, **kwargs):
+        calls.append("second")
+
+    def positional_only(positional, /):
+        calls.append("second")
+
+    reg = ToolRegistry()
+    reg.register_callable("test.first", first, summary="record dispatch")
+    if key == "positional":
+        reg.register_callable("test.second", positional_only, summary="positional only")
+    else:
+        reg.register_callable("test.second", with_context, summary="context", requires_ctx=True)
+
+    raw = _minimal_workflow()
+    sg = raw["subgraphs"]["sg_def"]
+    sg["nodes"]["first"] = {"type": "tool", "tool": "test.first"}
+    sg["nodes"]["step"].update(tool="test.second", inputs={key: "bad"})
+    sg["edges"][:1] = [["START", "first"], ["first", "step"]]
+    workflow = _write_workflow(tmp_path, raw)
+    (tmp_path / "skills").mkdir()
+    result = gap.execute(workflow, SimpleNamespace(tool_registry=reg), skills=tmp_path)
+
+    assert calls == []
+    assert not result.success and result.exit_status is None
+    assert isinstance(result.error, GraphValidationError)
+    assert key in str(result.error)
+    assert "(T1)" in str(result.error)
 
 
 def test_no_tool_registry_skips_tool_schema_checks(tmp_path: Path) -> None:

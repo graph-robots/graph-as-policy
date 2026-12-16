@@ -63,6 +63,13 @@ Rules (v3):
     SK4. A subgraph output bound to such a node names a field its
          ``run()`` returns.
 
+  Tool contract (when ``tool_registry`` is provided -- see
+  :func:`_check_tool_node_inputs`):
+    T1.  Every ``type: tool`` node whose ``tool`` is registered in
+         ``tool_registry`` binds every required parameter of the tool
+         and no unknown parameters (unless the tool accepts ``**kwargs``).
+         Dispatch reserves ``self``, ``name`` and ``ctx``.
+
 Declared subgraph input types ("PointCloud", "Se3Pose", ...) resolve
 through the :mod:`gap.schema` type registry; an unknown type name
 surfaces as an error-level issue. The TypedDict introspection helpers
@@ -71,6 +78,7 @@ describe what each node consumes and produces, which is unchanged in v3.
 
 from __future__ import annotations
 
+import difflib
 import importlib.util
 import inspect
 import logging
@@ -364,15 +372,25 @@ def validate_workflow(
             ``name in registry`` and ``registry.get(name)`` returning a
             descriptor whose ``schema`` attribute is a
             ``gap.tools.schema.UnitSchema``. When provided, enables
-            schema introspection on `type: tool` nodes for cross-binding
-            type checks. Unknown tools (e.g. `robot.*` connector tools
-            not yet registered at validate time) degrade to a
-            warning-level issue.
+            argument validation (T1) and schema introspection on `type: tool`
+            nodes for cross-binding type checks. Unregistered subgraph tools
+            still produce a warning rather than a validation error.
     """
     issues: list[ValidationIssue] = []
 
     # Workflow-level rules
     issues.extend(_check_workflow_level(wf))
+
+    if tool_registry is not None:
+        for node_name, node in wf.nodes.items():
+            if node.type == "tool":
+                issues.extend(
+                    _check_tool_node_inputs(
+                        f"workflow.nodes.{node_name}",
+                        node,
+                        tool_registry,
+                    )
+                )
 
     # Per-subgraph rules + node-schema introspection
     schemas: dict[tuple[str, str], NodeSchema] = {}
@@ -387,6 +405,14 @@ def validate_workflow(
             )
             if sch is not None:
                 schemas[(sg_name, node_name)] = sch
+            if tool_registry is not None and node.type == "tool":
+                issues.extend(
+                    _check_tool_node_inputs(
+                        f"subgraphs.{sg_name}.nodes.{node_name}",
+                        node,
+                        tool_registry,
+                    )
+                )
 
     # Skill contract (SK1-SK4). After the schemas: SK4 reads a local
     # script's introspected outputs from them.
@@ -1317,6 +1343,146 @@ def _try_build_node_schema(
             f"could not introspect schema: {e}",
         ))
     return None
+
+
+def _format_unknown_kwargs(unknown: list[str], accepted: set[str]) -> str:
+    """Format unknown parameter names with close-match suggestions."""
+    parts = []
+    accepted_sorted = sorted(accepted)
+    for name in unknown:
+        close = difflib.get_close_matches(name, accepted_sorted, n=1, cutoff=0.6)
+        parts.append(f"{name!r} (did you mean {close[0]!r}?)" if close else repr(name))
+    return ", ".join(parts)
+
+
+def _tool_signature(
+    tool_name: str,
+    tool_registry: Any,
+    inputs: dict[str, Any],
+) -> tuple[set[str], set[str], bool] | None:
+    """``(required, accepted, takes_var_kw)`` for a registered tool, or None.
+
+    Prefers the live Python callable registered on
+    ``tool_registry.python_adapter`` when available (handles ``**kwargs`` and
+    custom ``requires_ctx`` parameter names accurately, matching
+    ``PythonAdapter.invoke``). Falls back to ``descriptor.schema.inputs`` for
+    RPC tools and duck-typed registries.
+    """
+    python_adapter = getattr(tool_registry, "python_adapter", None)
+    callables = getattr(python_adapter, "_callables", None)
+    if isinstance(callables, dict) and tool_name in callables:
+        fn = callables[tool_name]
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            sig = None
+        if sig is not None:
+            parameters = sig.parameters
+            requires_ctx_map = getattr(python_adapter, "_requires_ctx", {})
+            inject_ctx = requires_ctx_map.get(tool_name, False)
+            injected = next(iter(parameters), None) if inject_ctx else None
+            required: set[str] = set()
+            accepted: set[str] = set()
+            var_kw = False
+            for pname, param in parameters.items():
+                if pname == injected:
+                    continue
+                if param.kind is inspect.Parameter.VAR_KEYWORD:
+                    var_kw = True
+                    continue
+                if param.kind is inspect.Parameter.VAR_POSITIONAL:
+                    continue
+                accepted.add(pname)
+                if param.default is inspect.Parameter.empty:
+                    required.add(pname)
+            # Keep the detailed missing/unknown diagnostics below. Even when
+            # names match, Python may reject a keyword for a positional-only
+            # argument or a second value for the injected context.
+            if required <= inputs.keys() and (var_kw or inputs.keys() <= accepted):
+                args = (None,) if inject_ctx else ()
+                sig.bind(*args, **inputs)
+            return required, accepted, var_kw
+
+    try:
+        descriptor = tool_registry.get(tool_name)
+    except Exception:
+        return None
+    schema = getattr(descriptor, "schema", None)
+    schema_inputs = getattr(schema, "inputs", None)
+    if not isinstance(schema_inputs, dict):
+        return None
+    # RPC tools registered without an explicit schema carry an empty UnitSchema
+    # stub; skip checking rather than rejecting all kwargs as unknown.
+    if getattr(descriptor, "transport", None) == "rpc" and not schema_inputs:
+        return None
+    required = {
+        fname for fname, finfo in schema_inputs.items() if bool(getattr(finfo, "required", False))
+    }
+    return required, set(schema_inputs), False
+
+
+def _check_tool_node_inputs(
+    node_loc: str,
+    node: NodeDef,
+    tool_registry: Any,
+) -> list[ValidationIssue]:
+    """T1: validate a ``type: tool`` node's ``inputs`` kwargs against the
+    registered tool's parameter signature before execution."""
+    tool_name = node.tool or ""
+    if not tool_name or tool_name not in tool_registry:
+        return []
+    if not isinstance(node.inputs, dict):
+        return []
+
+    # NodeContext.tool(self, name, ...) and ToolRegistry.invoke(..., ctx=...)
+    # consume these names before the registered callable sees any kwargs.
+    reserved = sorted(node.inputs.keys() & {"self", "name", "ctx"})
+    if reserved:
+        return [
+            _issue(
+                "error",
+                f"{node_loc}.inputs",
+                f"tool {tool_name!r}: input names {reserved!r} reserved by dispatch (T1)",
+            )
+        ]
+    try:
+        signature = _tool_signature(tool_name, tool_registry, node.inputs)
+    except TypeError as exc:
+        return [_issue("error", f"{node_loc}.inputs", f"tool {tool_name!r}: {exc} (T1)")]
+    if signature is None:
+        return []
+    required, accepted, var_kw = signature
+
+    issues: list[ValidationIssue] = []
+    bound = node.inputs.keys()
+    accepted_str = ", ".join(sorted(accepted)) or "(none)"
+
+    if not var_kw:
+        unknown = sorted(bound - accepted)
+        if unknown:
+            issues.append(
+                _issue(
+                    "error",
+                    f"{node_loc}.inputs",
+                    f"tool {tool_name!r} does not accept "
+                    f"{_format_unknown_kwargs(unknown, accepted)}; "
+                    f"its parameters are {accepted_str} (T1)",
+                )
+            )
+
+    missing = sorted(required - bound)
+    if missing:
+        issues.append(
+            _issue(
+                "error",
+                f"{node_loc}.inputs",
+                f"tool {tool_name!r} requires "
+                f"{', '.join(repr(m) for m in missing)}; "
+                f"its parameters are {accepted_str} (T1)",
+            )
+        )
+
+    return issues
 
 
 def _issue(severity: str, location: str, message: str) -> ValidationIssue:
